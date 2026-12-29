@@ -1,17 +1,285 @@
-name: Compilar MiReverb
-on: [push, workflow_dispatch]
+#include <juce_audio_utils/juce_audio_utils.h>
+#include <array>
+#include <vector>
+#include <cmath>
 
-jobs:
-  windows:
-    runs-on: windows-2022
-    steps:
-      - uses: actions/checkout@v5
-      - name: Configurar
-        run: cmake -B build -A x64
-      - name: Compilar
-        run: cmake --build build --config Release --parallel
-      - uses: actions/upload-artifact@v6
-        with:
-          name: MiReverb-VST3
-          path: build/MiReverb_artefacts/Release/VST3
-          if-no-files-found: error
+// Linea de retardo circular con lectura interpolada
+struct Delay {
+    std::vector<float> buf; int w = 0;
+    void prepare(int n) { buf.assign((size_t) n + 4, 0.0f); w = 0; }
+    float read(float d) const {
+        const int n = (int) buf.size();
+        float r = (float) w - d; if (r < 0) r += (float) n;
+        const int i = (int) r; const float f = r - (float) i;
+        return buf[(size_t)(i % n)] * (1 - f) + buf[(size_t)((i + 1) % n)] * f;
+    }
+    void push(float x) { buf[(size_t) w] = x; w = (w + 1) % (int) buf.size(); }
+};
+
+using APVTS = juce::AudioProcessorValueTreeState;
+
+// Cada espacio: caracter interno + valores de partida
+struct Space {
+    const char* name;
+    float scale, diffusion, mod, erSpread;
+    float pre, decay, low, high, er;
+};
+static const Space spaces[6] = {
+    {"Room",     0.55f, 0.60f,  3.0f, 0.6f,  8,  0.8f, 1.0f, 0.55f, 55},
+    {"Chamber",  0.80f, 0.70f,  4.0f, 0.8f, 15,  1.4f, 1.1f, 0.60f, 45},
+    {"Hall",     1.20f, 0.62f,  6.0f, 1.2f, 25,  2.6f, 1.2f, 0.45f, 30},
+    {"Cathedral",1.60f, 0.65f,  8.0f, 1.8f, 45,  6.0f, 1.4f, 0.35f, 20},
+    {"Plate",    0.70f, 0.75f,  5.0f, 0.2f,  0,  1.8f, 0.8f, 0.85f,  0},
+    {"Ambience", 0.40f, 0.72f,  2.0f, 0.5f,  0,  0.4f, 0.9f, 0.70f, 70},
+};
+
+static APVTS::ParameterLayout makeParams() {
+    APVTS::ParameterLayout p;
+    auto add = [&](const char* id, const char* name, float lo, float hi, float def) {
+        p.add(std::make_unique<juce::AudioParameterFloat>(juce::ParameterID{id, 1}, name, lo, hi, def));
+    };
+    add("mix",    "Mix (%)",              0, 100, 25);
+    add("pre",    "Pre-delay (ms)",       0, 250, 20);
+    add("size",   "Tamano",            0.3f, 2.0f, 1.0f);
+    add("decay",  "Decay medios (s)",  0.2f, 12.0f, 2.0f);
+    add("low",    "Decay graves (x)", 0.25f, 2.0f, 1.0f);
+    add("high",   "Decay agudos (x)",  0.1f, 1.0f, 0.5f);
+    add("xlow",   "Corte graves (Hz)",   80, 1000, 250);
+    add("xhigh",  "Corte agudos (Hz)", 1500, 12000, 5000);
+    add("duck",   "Ducking (%)",          0, 100, 0);
+    add("rel",    "Ducking release (ms)",30, 1000, 250);
+    p.add(std::make_unique<juce::AudioParameterChoice>(juce::ParameterID{"space", 2}, "Espacio",
+        juce::StringArray{"Room", "Chamber", "Hall", "Cathedral", "Plate", "Ambience"}, 2));
+    add("er",     "Reflexiones (%)",      0, 100, 30);
+    return p;
+}
+
+class MiReverb : public juce::AudioProcessor {
+public:
+    MiReverb() : AudioProcessor(BusesProperties()
+        .withInput("Input", juce::AudioChannelSet::stereo(), true)
+        .withOutput("Output", juce::AudioChannelSet::stereo(), true)),
+        state(*this, nullptr, "PARAMS", makeParams()) {}
+
+    void prepareToPlay(double rate, int) override {
+        sr = (float) rate;
+        for (auto& d : lines) d.prepare((int)(sr * 0.25f));
+        for (auto& d : pre)   d.prepare((int)(sr * 0.45f));
+        for (auto& c : diff) for (auto& d : c) d.prepare((int)(sr * 0.02f));
+        lpLow.fill(0); lpHigh.fill(0); env = 0; phase = 0;
+        sizeNow = get("size") * spaces[(int) get("space")].scale; preNow = get("pre");
+    }
+    void releaseResources() override {}
+    bool isBusesLayoutSupported(const BusesLayout& l) const override {
+        return l.getMainInputChannelSet() == juce::AudioChannelSet::stereo()
+            && l.getMainOutputChannelSet() == juce::AudioChannelSet::stereo();
+    }
+
+    void processBlock(juce::AudioBuffer<float>& audio, juce::MidiBuffer&) override {
+        juce::ScopedNoDenormals noDenormals;
+        static constexpr float ms[8]  = {29.7f,37.1f,41.1f,43.7f,53.3f,59.9f,67.7f,73.1f};
+        static constexpr float apMs[4] = {4.7f, 3.6f, 12.7f, 9.3f};
+        const float mix = get("mix") * 0.01f, duck = get("duck") * 0.01f;
+        const Space& sp = spaces[(int) get("space")];
+        const float er = get("er") * 0.01f;
+        const float size = get("size") * sp.scale, preMs = get("pre"), decay = get("decay");
+        const float tLow = decay * get("low"), tHigh = decay * get("high");
+        const float aLow  = 1 - std::exp(-juce::MathConstants<float>::twoPi * get("xlow") / sr);
+        const float aHigh = 1 - std::exp(-juce::MathConstants<float>::twoPi * get("xhigh") / sr);
+        const float att = 1 - std::exp(-1.0f / (0.005f * sr));
+        const float rel = 1 - std::exp(-1.0f / (get("rel") * 0.001f * sr));
+        const float smooth = 1 - std::exp(-1.0f / (0.1f * sr));
+
+        float* L = audio.getWritePointer(0);
+        float* R = audio.getWritePointer(1);
+        std::array<float, 8> gM {}, gL {}, gH {};
+        auto gain = [this](float len, float t60) { return std::pow(10.0f, -3.0f * len / (sr * t60)); };
+        for (int i = 0; i < 8; ++i) {
+            const float len = ms[i] * 0.001f * sr * size;
+            gM[(size_t)i] = gain(len, decay);
+            gL[(size_t)i] = gain(len, tLow);
+            gH[(size_t)i] = gain(len, tHigh);
+        }
+
+        for (int n = 0; n < audio.getNumSamples(); ++n) {
+            const float dry[2] = { L[n], R[n] };
+            sizeNow += (size - sizeNow) * smooth;
+            preNow  += (preMs - preNow) * smooth;
+
+            float early[2] = {0, 0};
+            // Pre-delay y difusion de entrada (2 all-pass por canal)
+            float in[2];
+            for (int c = 0; c < 2; ++c) {
+                pre[(size_t)c].push(dry[c]);
+                float x = pre[(size_t)c].read(1.0f + preNow * 0.001f * sr);
+                // Primeras reflexiones: 4 ecos distintos por canal
+                static constexpr float taps[2][4] = {{7.3f, 17.9f, 29.3f, 43.1f}, {9.7f, 21.1f, 34.7f, 47.9f}};
+                static constexpr float level[4] = {0.45f, 0.35f, 0.27f, 0.2f};
+                for (int t = 0; t < 4; ++t)
+                    early[c] += level[t] * pre[(size_t)c].read(1.0f + (preNow + taps[c][t] * sp.erSpread) * 0.001f * sr);
+                for (int k = 0; k < 2; ++k) {
+                    auto& ap = diff[(size_t)c][(size_t)k];
+                    const float z = ap.read(apMs[c + 2 * k] * 0.001f * sr);
+                    const float v = x + sp.diffusion * z;
+                    ap.push(v);
+                    x = z - sp.diffusion * v;
+                }
+                in[c] = x;
+            }
+
+            phase += 0.4f / sr; if (phase >= 1) phase -= 1;
+            std::array<float, 8> out {};
+            float sum = 0;
+            for (int i = 0; i < 8; ++i) {
+                const auto u = (size_t) i;
+                const float mod = sp.mod * std::sin(juce::MathConstants<float>::twoPi * (phase + i / 8.0f));
+                const float x = lines[u].read(ms[i] * 0.001f * sr * sizeNow + mod);
+                // Decay en tres bandas: dos filtros shelving en serie
+                lpLow[u] += aLow * (x - lpLow[u]);
+                const float y = gM[u] * x + (gL[u] - gM[u]) * lpLow[u];
+                const float r = gH[u] / gM[u];
+                lpHigh[u] += aHigh * (y - lpHigh[u]);
+                out[u] = r * y + (1 - r) * lpHigh[u];
+                sum += out[u];
+            }
+            // Matriz Householder (ortogonal) y realimentacion
+            for (int i = 0; i < 8; ++i)
+                lines[(size_t)i].push(out[(size_t)i] - 0.25f * sum + 0.5f * in[i % 2]);
+
+            const float wetL = 0.5f * (out[0] - out[2] + out[4] - out[6]);
+            const float wetR = 0.5f * (out[1] - out[3] + out[5] - out[7]);
+
+            const float peak = std::max(std::abs(dry[0]), std::abs(dry[1]));
+            env += (peak > env ? att : rel) * (peak - env);
+            const float g = 1 - duck * std::min(1.0f, env * 4.0f);
+
+            L[n] = dry[0] * (1 - mix) + (wetL + er * early[0]) * g * mix;
+            R[n] = dry[1] * (1 - mix) + (wetR + er * early[1]) * g * mix;
+        }
+    }
+
+    juce::AudioProcessorEditor* createEditor() override;
+    bool hasEditor() const override { return true; }
+    const juce::String getName() const override { return "MiReverb"; }
+    bool acceptsMidi() const override { return false; }
+    bool producesMidi() const override { return false; }
+    double getTailLengthSeconds() const override { return 25.0; }
+    int getNumPrograms() override { return 1; }
+    int getCurrentProgram() override { return 0; }
+    void setCurrentProgram(int) override {}
+    const juce::String getProgramName(int) override { return {}; }
+    void changeProgramName(int, const juce::String&) override {}
+    void getStateInformation(juce::MemoryBlock& m) override {
+        if (auto xml = state.copyState().createXml()) copyXmlToBinary(*xml, m);
+    }
+    void setStateInformation(const void* d, int n) override {
+        if (auto xml = getXmlFromBinary(d, n)) state.replaceState(juce::ValueTree::fromXml(*xml));
+    }
+private:
+    float get(const char* id) const { return state.getRawParameterValue(id)->load(); }
+    APVTS state;
+    std::array<Delay, 8> lines;
+    std::array<Delay, 2> pre;
+    std::array<std::array<Delay, 2>, 2> diff;
+    std::array<float, 8> lpLow {}, lpHigh {};
+    float sr = 44100, env = 0, phase = 0, sizeNow = 1, preNow = 0;
+};
+
+juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter() { return new MiReverb(); }
+
+class Editor : public juce::AudioProcessorEditor, private juce::Timer {
+public:
+    Editor(juce::AudioProcessor& proc, APVTS& s) : AudioProcessorEditor(proc), state(s) {
+        look.setColour(juce::Slider::rotarySliderFillColourId, orange);
+        look.setColour(juce::Slider::rotarySliderOutlineColourId, juce::Colour(0xff34343a));
+        look.setColour(juce::Slider::thumbColourId, cream);
+        look.setColour(juce::Slider::textBoxTextColourId, cream);
+        look.setColour(juce::Slider::textBoxOutlineColourId, juce::Colours::transparentBlack);
+        look.setColour(juce::TextButton::buttonColourId, juce::Colour(0xff26262b));
+        look.setColour(juce::TextButton::buttonOnColourId, orange);
+        look.setColour(juce::TextButton::textColourOffId, cream);
+        look.setColour(juce::TextButton::textColourOnId, juce::Colours::black);
+        look.setColour(juce::Label::textColourId, cream);
+        setLookAndFeel(&look);
+
+        for (int i = 0; i < 6; ++i) {
+            auto& b = buttons[(size_t) i];
+            b.setButtonText(spaces[i].name);
+            b.onClick = [this, i] { choose(i); };
+            addAndMakeVisible(b);
+        }
+        static const char* ids[11]   = {"pre","size","decay","er","mix","low","high","xlow","xhigh","duck","rel"};
+        static const char* names[11] = {"PRE-DELAY ms","SIZE","DECAY s","REFLEXIONES %","MIX %",
+            "GRAVES x","AGUDOS x","CORTE GRAVES","CORTE AGUDOS","DUCKING %","RELEASE ms"};
+        for (size_t i = 0; i < 11; ++i) {
+            auto& k = knobs[i];
+            k.setSliderStyle(juce::Slider::RotaryHorizontalVerticalDrag);
+            k.setTextBoxStyle(juce::Slider::TextBoxBelow, false, 80, 18);
+            labels[i].setText(names[i], juce::dontSendNotification);
+            labels[i].setJustificationType(juce::Justification::centred);
+            labels[i].setFont(juce::Font(juce::FontOptions(12.0f, juce::Font::bold)));
+            addAndMakeVisible(k);
+            addAndMakeVisible(labels[i]);
+            links[i] = std::make_unique<APVTS::SliderAttachment>(state, ids[i], k);
+            k.textFromValueFunction = [](double v) { return juce::String(v, v < 20 ? 2 : 0); };
+            k.updateText();
+        }
+        setSize(760, 430);
+        timerCallback();
+        startTimerHz(15);
+    }
+    ~Editor() override { setLookAndFeel(nullptr); }
+
+    void paint(juce::Graphics& g) override {
+        g.setGradientFill(juce::ColourGradient(juce::Colour(0xff1d1d22), 0, 0,
+                                               juce::Colour(0xff09090b), 0, (float) getHeight(), false));
+        g.fillAll();
+        g.setColour(orange);
+        g.setFont(juce::Font(juce::FontOptions(28.0f, juce::Font::bold)));
+        g.drawText("MiREVERB", 20, 10, 300, 36, juce::Justification::centredLeft);
+        g.setColour(cream);
+        g.setFont(juce::Font(juce::FontOptions(13.0f)));
+        g.drawText("YIN YANG MUSIK", getWidth() - 220, 10, 200, 36, juce::Justification::centredRight);
+    }
+
+    void resized() override {
+        for (int i = 0; i < 6; ++i)
+            buttons[(size_t) i].setBounds(20 + i * 121, 56, 115, 34);
+        for (int i = 0; i < 11; ++i) {
+            const bool top = i < 5;
+            const int w = top ? 144 : 120;
+            const int x = 20 + (top ? i : i - 5) * w;
+            const int y = top ? 108 : 270;
+            labels[(size_t) i].setBounds(x, y, w, 18);
+            knobs[(size_t) i].setBounds(x, y + 20, w, top ? 130 : 120);
+        }
+    }
+
+private:
+    void set(const char* id, float v) {
+        auto* p = state.getParameter(id);
+        p->beginChangeGesture();
+        p->setValueNotifyingHost(p->convertTo0to1(v));
+        p->endChangeGesture();
+    }
+    void choose(int i) {
+        const auto& s = spaces[i];
+        set("space", (float) i); set("size", 1.0f); set("pre", s.pre); set("decay", s.decay);
+        set("low", s.low); set("high", s.high); set("er", s.er);
+    }
+    void timerCallback() override {
+        const int now = (int) state.getRawParameterValue("space")->load();
+        for (int i = 0; i < 6; ++i)
+            buttons[(size_t) i].setToggleState(i == now, juce::dontSendNotification);
+    }
+
+    const juce::Colour orange {0xffff8a1f}, cream {0xfff1e6cc};
+    APVTS& state;
+    juce::LookAndFeel_V4 look;
+    std::array<juce::TextButton, 6> buttons;
+    std::array<juce::Slider, 11> knobs;
+    std::array<juce::Label, 11> labels;
+    std::array<std::unique_ptr<APVTS::SliderAttachment>, 11> links;
+};
+
+juce::AudioProcessorEditor* MiReverb::createEditor() { return new Editor(*this, state); }
